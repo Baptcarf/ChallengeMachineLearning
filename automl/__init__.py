@@ -1,13 +1,14 @@
 import logging
-import numpy as np
 import random
+
+import numpy as np
 
 from .__main__ import AutoML
 from .config import N_JOBS, N_TRIALS, RANDOM_STATE, TIME_BUDGET
 from .data import Dataset, lireDataset, listerDatasets
 from .log import configurerLogs
 
-configurerLogs()
+configurerLogs(optunaLogs=False)
 
 _default = AutoML()
 

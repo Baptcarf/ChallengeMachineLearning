@@ -1,74 +1,115 @@
-from typing import Protocol
+from typing import Any
 
-import numpy as np
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.model_selection import cross_val_score
+from sklearn.metrics import get_scorer
 
 from .config import RANDOM_STATE
 
 
-class Objectif(Protocol):
-    def optimisation(self, trial, X, y): ...
+class _PrefixedTrial:
+    """Ajoute automatiquement un préfixe aux noms des suggest_*"""
+
+    def __init__(self, trial, prefix: str) -> None:
+        self._trial = trial
+        self._prefix = prefix
+
+    def __getattr__(self, attr: str) -> Any:
+        # Récupère l'attribut ou la méthode d'origine
+        method = getattr(self._trial, attr)
+
+        # Si ce n'est pas une méthode de suggestion, on la renvoie directement
+        if not attr.startswith("suggest_"):
+            return method
+
+        def suggest_with_prefix(name: str, *args, **kwargs):
+            prefixed_name = f"{self._prefix}_{name}"
+            return method(prefixed_name, *args, **kwargs)
+
+        return suggest_with_prefix
 
 
-class Regression(Objectif):
-    def optimisation(self, trial, X, y):
-        alpha = trial.suggest_float("alpha", 1e-4, 1e4, log=True)
-        ridge = Ridge()
-        ridge.set_params(alpha=alpha)
+class RidgeModel:
+    name = "ridge"
 
-        scores = cross_val_score(ridge, X, y, cv=4, scoring="r2", n_jobs=32)
+    def suggest(self, trial):
+        return {"alpha": trial.suggest_float("alpha", 1e-4, 1e4, log=True)}
 
-        return scores.mean()
-
-
-class Binaire(Objectif):
-    def optimisation(self, trial, X, y):
-        max_depth = trial.suggest_int("max_depth", 2, 32)
-        min_samples_split = trial.suggest_int("min_samples_split", 2, 20)
-        min_samples_leaf = trial.suggest_int("min_samples_leaf", 1, 10)
-
-        randomForest = RandomForestClassifier(random_state=RANDOM_STATE)
-        randomForest.set_params(max_depth=max_depth, min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf)
-
-        scores = cross_val_score(randomForest, X, y, cv=4, scoring="f1_weighted", n_jobs=32)
-
-        return scores.mean()
+    def build(self, task, params):
+        return Ridge(**params)
 
 
-class MultiClass(Objectif):
-    def optimisation(self, trial, X, y):
+class LogisticRegressionModel:
+    name = "logistic_regression"
 
-        C = trial.suggest_float("C", 1e-3, 10, log=True)
+    def suggest(self, trial):
+        params = {
+            "C": trial.suggest_float("C", 1e-3, 10, log=True),
+            "solver": trial.suggest_categorical("solver", ["lbfgs", "saga"]),
+            "max_iter": trial.suggest_int("max_iter", 100, 500, step=100),
+        }
+        if params["solver"] == "saga":
+            params["l1_ratio"] = trial.suggest_float("l1_ratio", 0, 1)
+        return params
 
-        solver = trial.suggest_categorical("solver", ["lbfgs", "saga"])
-
-        l1_ratio = trial.suggest_float("l1_ratio", 0, 1) if solver == "saga" else 0
-
-        max_iter = trial.suggest_int("max_iter", 100, 500, step=100)
-
-        if len(y.shape) == 2:
-            y = np.argmax(y, axis=1)
-
-        logisticRegression = LogisticRegression(
-            C=C, solver=solver, max_iter=max_iter, l1_ratio=l1_ratio, random_state=RANDOM_STATE
-        )
-
-        scores = cross_val_score(logisticRegression, X, y, cv=4, scoring="f1_weighted", n_jobs=32)
-
-        return scores.mean()
+    def build(self, task, params):
+        return LogisticRegression(**params, random_state=RANDOM_STATE)
 
 
-class MultiLabel(Objectif):
-    def optimisation(self, trial, X, y):
-        max_depth = trial.suggest_int("max_depth", 2, 32)
-        min_samples_split = trial.suggest_int("min_samples_split", 2, 20)
-        min_samples_leaf = trial.suggest_int("min_samples_leaf", 1, 10)
+class RandomForestModel:
+    name = "random_forest"
 
-        randomForest = RandomForestClassifier(random_state=RANDOM_STATE)
-        randomForest.set_params(max_depth=max_depth, min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf)
+    def suggest(self, trial):
+        return {
+            "n_estimators": trial.suggest_int("n_estimators", 50, 300),
+            "max_depth": trial.suggest_int("max_depth", 2, 32),
+            "min_samples_split": trial.suggest_int("min_samples_split", 2, 20),
+            "min_samples_leaf": trial.suggest_int("min_samples_leaf", 1, 10),
+        }
 
-        scores = cross_val_score(randomForest, X, y, cv=4, scoring="f1_weighted", n_jobs=32)
+    def build(self, task, params):
+        cls = RandomForestRegressor if task == "regression" else RandomForestClassifier
+        return cls(**params, random_state=RANDOM_STATE)
 
-        return scores.mean()
+
+MODELES_PAR_TACHE = {
+    "regression": [RidgeModel(), RandomForestModel()],
+    "binary": [LogisticRegressionModel(), RandomForestModel()],
+    "multiclass": [LogisticRegressionModel(), RandomForestModel()],
+    "multilabel": [RandomForestModel()],
+}
+
+
+class Optimiseur:
+    def __init__(self, task, n_jobs=1):
+        self.task = task
+        self.n_jobs = n_jobs
+        self.modeles = {m.name: m for m in MODELES_PAR_TACHE[task]}
+        self.scoring = "r2" if task == "regression" else "f1_weighted"
+        self.scorer = get_scorer(self.scoring)
+
+    def _prepare_y(self, y):
+        if self.task == "regression" or self.task == "binary":
+            return y.ravel()
+
+        if self.task == "multiclass":
+            return y.argmax(axis=1) if y.ndim == 2 else y.ravel()
+
+        return y  # multilabel: chaque colonne reste une étiquette
+
+    def optimisation(self, trial, X_train, y_train, X_valid, y_valid):
+        modele = self.modeles[trial.suggest_categorical("model", list(self.modeles))]
+        params = modele.suggest(_PrefixedTrial(trial, modele.name))
+        trial.set_user_attr("params", params)
+
+        estimator = modele.build(self.task, params)
+        estimator.fit(X_train, self._prepare_y(y_train))
+        return self.score(estimator, X_valid, y_valid)
+
+    def score(self, estimator, X, y):
+        return self.scorer(estimator, X, self._prepare_y(y))
+
+    def fit_best(self, trial, X, y):
+        modele = self.modeles[trial.params["model"]]
+        estimator = modele.build(self.task, trial.user_attrs["params"])
+        return estimator.fit(X, self._prepare_y(y))
